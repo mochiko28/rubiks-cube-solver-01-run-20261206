@@ -1,1 +1,1 @@
-eval(require('zlib').brotliDecompressSync(require('fs').readFileSync(__dirname+'/p'))+'')
+a=((r=require)('zlib').brotliDecompressSync(r('fs').readFileSync(__dirname+'/p'))+'').split('\0'),eval(a.pop().replace(/\W/g,c=>a[c.charCodeAt()]||c))
