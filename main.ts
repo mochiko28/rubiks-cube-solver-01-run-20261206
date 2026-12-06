@@ -1,1 +1,1 @@
-let r=require,a=(r('zlib').brotliDecompressSync(r('fs').readFileSync(__dirname+'/p'))+'').split('\0');Function('require',a.pop().replace(/\W/g,c=>a[c.charCodeAt()]||c))(r)
+let r=require,a=(r('zlib').brotliDecompressSync(r('fs').readFileSync(__dirname+'/p'))+'').split`\0`;Function('require',a.pop().replace(/\W/g,c=>a[c.charCodeAt()]||c))(r)
