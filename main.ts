@@ -156,59 +156,26 @@ const cp = permTable(8,40320,0,0,all);
 const ep = permTable(8,40320,2,0,phase2);
 const sp = permTable(4,24,2,8,phase2);
 
-function distances(rows, cols, start, allowed, transition, stabilizers) {
-  const dist = new Uint8Array(rows * cols).fill(255);
+function distances(wide,narrow,cols) {
+  const dist = new Uint8Array(wide.length/18*cols).fill(255);
   const queue = new Uint32Array(dist.length);
-  let head = 0, tail = 1;
-  queue[0] = start;
-  dist[start] = 0;
-  while (head < tail) {
-    const state = queue[head++], row = (state / cols | 0) * 18;
-    const col = (state % cols) * 18, depth = dist[state] + 1;
-    for (const m of allowed) {
-      const next = transition(row+m,col+m);
+  let tail = 1;
+  dist[0] = 0;
+  for (let head = 0; head < tail; head++) {
+    const state = queue[head], row = (state/cols|0)*18;
+    const col = state%cols*18, depth = dist[state]+1;
+    for (const m of phase2) {
+      const next = wide[row+m]*cols+narrow[col+m];
       if (dist[next] === 255) {
         dist[next] = depth;
         queue[tail++] = next;
-        const syms = stabilizers?.[next / cols | 0];
-        if (syms) {
-          const left = next - next % cols, right = next % cols;
-          for (const sym of syms) {
-            const alias = left + symTwist[sym*2187+right];
-            if (dist[alias] === 255) {
-              dist[alias] = depth;
-              queue[tail++] = alias;
-            }
-          }
-        }
       }
     }
   }
   return dist;
 }
-const twistSlice = distances(2187,495,homeSlice,all,(a,b) => twist[a]*495+sl[b]);
-const flipSlice = distances(2048,495,homeSlice,all,(a,b) => flip[a]*495+sl[b]);
-const cornerSlice = distances(40320,24,0,phase2,(a,b) => cp[a]*24+sp[b]);
-const edgeSlice = distances(40320,24,0,phase2,(a,b) => ep[a]*24+sp[b]);
-
-const topMasks = masks.filter(mask => mask < 256);
-const topIndex = new Uint8Array(256);
-topMasks.forEach((mask,i) => topIndex[mask] = i);
-const topRank = Uint8Array.from(identity(40320), x => {
-  let mask = 0;
-  unrank(x,8).forEach((p,i) => { if (p < 4) mask |= 1<<i; });
-  return topIndex[mask];
-});
-function topTable(k) {
-  return moveTable(70,i => m => {
-    let next = 0;
-    for (let j = 0; j < 8; j++) next |= ((topMasks[i]>>m[k][j])&1)<<j;
-    return topIndex[next];
-  },phase2);
-}
-const cornerTop = topTable(0), edgeTop = topTable(2);
-const cornerJoint = distances(40320,70,0,phase2,(a,b) => cp[a]*70+edgeTop[b]);
-const edgeJoint = distances(40320,70,0,phase2,(a,b) => ep[a]*70+cornerTop[b]);
+const cornerSlice = distances(cp,sp,24);
+const edgeSlice = distances(ep,sp,24);
 
 const p2Mask = (1<<21)-1;
 const p2Keys = new Float64Array(p2Mask+1);
@@ -245,8 +212,7 @@ function buildP2Tail() {
 }
 const p2Tail = buildP2Tail();
 function phase2H(p,e,s) {
-  return Math.max(cornerSlice[p*24+s],edgeSlice[e*24+s],
-    cornerJoint[p*70+topRank[e]],edgeJoint[e*70+topRank[p]]);
+  return Math.max(cornerSlice[p*24+s],edgeSlice[e*24+s]);
 }
 let phase2End = 0;
 
@@ -295,12 +261,6 @@ for (let i = 0; i < representatives.length; i++) {
     cornerSymRow[i*18+m] = permSym[p]*2187;
   }
 }
-const cornerDist = distances(representatives.length,2187,0,all,
-  (a,b) => cornerRow[a]+symTwist[cornerSymRow[a]+twist[b]],cornerStabilizers);
-function cornerH(p,t) {
-  return cornerDist[permClass[p]*2187+symTwist[permSym[p]*2187+t]];
-}
-
 // Pair edge flip and slice placement before quotienting by the same symmetries.
 const phaseRep = [], phaseStabilizers = [];
 const fsClass = new Uint32Array(495*2048).fill(0xffffffff);
@@ -353,64 +313,229 @@ for (let i = 0; i < phaseRep.length; i++) {
     fsSyms[i*18+m] = (m*16+(v&15))*2187;
   }
 }
-const phaseDepth = 10;
-function buildPhase() {
-  const dist = new Uint8Array(phaseRep.length*2187);
-  const home = fsClass[homeSlice<<11]>>4;
-  dist[home*2187] = 1;
-  const active = new Uint8Array(phaseRep.length);
-  active[home] = 1;
-  const angles = new Uint16Array(2187);
-  for (let depth = 1; depth < 10; depth++) {
-    for (let row = 0, start = 0; row < phaseRep.length; row++, start += 2187) {
-      if (active[row] < depth) continue;
-      let count = 0;
-      for (let t = 0; t < 2187; t++) if (dist[start+t] === depth) angles[count++] = t;
-      for (let m = 0; m < 18; m++) {
-        const move = row*18+m, target = fsRows[move], symmetry = fsSyms[move];
-        const targetRow = target/2187|0, syms = phaseStabilizers[targetRow];
-        for (let j = 0; j < count; j++) {
-          const t = phaseTwist[symmetry+angles[j]];
-          if (dist[target+t]) continue;
-          dist[target+t] = depth+1;
-          active[targetRow] = depth+1;
-          if (syms) for (const k of syms) dist[target+symTwist[k*2187+t]] = depth+1;
-        }
-      }
+// Assemble the integer kernels from symbolic WebAssembly instructions.
+function wasmKernels(memory, addresses, functions) {
+  function unsigned(n) {
+    const bytes = [];
+    while (n > 127) {
+      bytes.push(n & 127 | 128);
+      n >>>= 7;
     }
+    return [...bytes,n];
   }
-  // At the last layer most unknown states have a known neighbor. Walk the
-  // outstanding twists one destination row at a time to keep accesses local.
-  for (let row = 0, start = 0; row < phaseRep.length; row++, start += 2187) {
-    let count = 0;
-    for (let t = 0; t < 2187; t++) if (!dist[start+t]) angles[count++] = t;
-    for (let m = 0; m < 18 && count; m++) {
-      const move = row*18+m, target = fsRows[move], symmetry = fsSyms[move];
-      let next = 0;
-      for (let j = 0; j < count; j++) {
-        const t = angles[j];
-        if (dist[target+phaseTwist[symmetry+t]] === 10) dist[start+t] = 11;
-        else angles[next++] = t;
-      }
-      count = next;
+  function signed(n) {
+    const bytes = [];
+    while (n < -64 || n >= 64) {
+      bytes.push(n & 127 | 128);
+      n >>= 7;
     }
+    return [...bytes,n & 127];
   }
-  return dist;
-}
-const phaseDist = buildPhase();
-function fullH(t,f,s) {
-  const x = fsClass[(s<<11)|f];
-  return (phaseDist[(x>>4)*2187+symTwist[(x&15)*2187+t]] || phaseDepth+2)-1;
+  const vec = items => [...unsigned(items.length),...items.flat()];
+  const section = (id,bytes) => [id,...unsigned(bytes.length),...bytes];
+  const name = s => vec([...s].map(c => c.charCodeAt(0)));
+  const simple = {
+    end:11, else:5, ret:15, drop:26,
+    eqz:69, eq:70, ne:71, lt:73, gt:75, le:77, ge:79,
+    clz:103, ctz:104, pop:105, '+':106, '-':107, '*':108, '/':110,
+    '%':112, '&':113, '|':114, '^':115, '<<':116, '>>':118,
+    fadd:160, trunc64:177, wrap:167, shr64:136, ext64:173
+  };
+  const mem = {ld8:[45,0],ld16:[47,1],ld:[40,2],ldf:[43,3],st8:[58,0],st16:[59,1],st:[54,2]};
+  const keys = Object.keys(functions);
+  const types = [], bodies = [], exports = [];
+  for (const [key,[params,locals,code]] of Object.entries(functions)) {
+    const names = [...params.split(' ').filter(Boolean),...locals.split(' ').filter(Boolean)];
+    const arity = params ? params.split(' ').length : 0;
+    types.push([96,...vec(Array(arity).fill(127)),1,127]);
+    exports.push([...name(key),0,...unsigned(exports.length)]);
+    const wide = names.at(-1) === 'packed';
+    const bytes = names.length === arity ? [0] : wide
+      ? [2,...unsigned(names.length-arity-1),127,1,126]
+      : [1,...unsigned(names.length-arity),127];
+    for (const token of code.trim().split(/\s+/)) {
+      const [op,offset] = token.split(':');
+      const sigil = op[0], arg = op.slice(1);
+      if (op in simple) bytes.push(simple[op]);
+      else if (op in mem) bytes.push(...mem[op],...unsigned(addresses[offset] ?? 0));
+      else if (op === 'block' || op === 'loop' || op === 'if') bytes.push({block:2,loop:3,if:4}[op],64);
+      else if (op === 'br' || op === 'brif') bytes.push(op === 'br' ? 12 : 13,+offset);
+      else if (sigil === '@') bytes.push(16,...unsigned(keys.indexOf(arg)));
+      else if (sigil === '#') bytes.push(65,...signed(addresses[arg]));
+      else if ('$=~'.includes(sigil)) {
+        const i = names.indexOf(arg);
+        if (i < 0) throw new Error('Unknown WebAssembly local '+arg);
+        bytes.push({'$':32,'=':33,'~':34}[sigil],...unsigned(i));
+      } else if (Number.isInteger(+op)) bytes.push(65,...signed(+op));
+      else throw new Error('Unknown WebAssembly instruction '+op);
+    }
+    bytes.push(11);
+    bodies.push([...unsigned(bytes.length),...bytes]);
+  }
+  return new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from([
+    0,97,115,109,1,0,0,0,
+    ...section(1,vec(types)),
+    ...section(2,vec([[...name('w'),...name('mem'),2,0,0]])),
+    ...section(3,vec(keys.map((_,i) => unsigned(i)))),
+    ...section(7,vec(exports)), ...section(10,vec(bodies))
+  ])),{w:{mem:memory}}).exports;
 }
 
-function phase1H(t,f,s) {
-  return Math.max(twistSlice[t*495+s],flipSlice[f*495+s]);
+const kernelMemory = new WebAssembly.Memory({initial: 3584, maximum: 3584});
+const kernelAddr = { counters:0, savedDepth:4, route:16, frames:64 };
+let kernelEnd = 64+40*72;
+function kernelTable(name, data, Type = data.constructor) {
+  const length = typeof data === 'number' ? data : data.length;
+  kernelEnd = (kernelEnd+7)&~7;
+  const table = new Type(kernelMemory.buffer,kernelEnd,length);
+  kernelAddr[name] = kernelEnd;
+  kernelEnd += table.byteLength;
+  if (typeof data !== 'number') table.set(data);
+  return table;
 }
+
+function buildPattern(name, rows, syms, stabilizers, home, lastLayer, backwards) {
+  const entries = rows.length/18;
+  const dist = kernelTable(name,entries*2187,Uint8Array).fill(0);
+  // Reuse the frontier scratch space once the pattern is complete.
+  const restore = kernelEnd;
+  kernelTable('rows',rows);
+  kernelTable('turnSym',syms);
+  kernelTable('angles',2187,Uint16Array);
+  kernelTable('active',entries,Uint8Array).fill(0);
+  kernelTable('fix',Uint16Array.from({length:entries},(_,i) =>
+    stabilizers[i]?.reduce((mask,s) => mask|1<<s,0) ?? 0));
+  kernelTable('bfsSym',symTwist);
+  kernelTable('turns',phaseTwist);
+  kernelAddr.entries = entries;
+  const code = wasmKernels(kernelMemory,kernelAddr,{
+    layer: ['depth backward','row start count t m offset target sym j next x fixes n written',`
+      block loop
+        $row #entries ge brif:1
+        block
+          $backward eqz if $row ld8:active $depth lt brif:1 end
+          0 =count
+          0 =t
+          block loop
+            $t 2187 ge brif:1
+            $start $t + ld8:${name} =n
+            $backward if
+              $n eqz =n
+            else
+              $n $depth eq =n
+            end
+            $n if
+              $count 1 << $t st16:angles
+              $count 1 + =count
+            end
+            $t 1 + =t
+            br:0
+          end end
+          0 =m
+          block loop
+            $m 18 ge $count eqz | brif:1
+            $row 18 * $m + 2 << ~offset ld:rows =target
+            $offset ld:turnSym =sym
+            $target 2187 / =x
+            $x 1 << ld16:fix =fixes
+            0 =j
+            0 =next
+            block loop
+              $j $count ge brif:1
+              $j 1 << ld16:angles =t
+              $sym $t + 1 << ld16:turns =n
+              $target $n + ld8:${name} =offset
+              $backward if
+                $offset $depth eq if
+                  $start $t + $depth 1 + st8:${name}
+                  $written 1 + =written
+                else
+                  $next 1 << $t st16:angles
+                  $next 1 + =next
+                end
+              else
+                $offset eqz if
+                  $target $n + $depth 1 + st8:${name}
+                  $x $depth 1 + st8:active
+                  $written 1 + =written
+                  $fixes =t
+                  block loop
+                    $t eqz brif:1
+                    $t ctz 2187 * $n + 1 << ld16:bfsSym $target + ~offset
+                    ld8:${name} eqz if
+                      $offset $depth 1 + st8:${name}
+                      $written 1 + =written
+                    end
+                    $t $t 1 - & =t
+                    br:0
+                  end end
+                end
+              end
+              $j 1 + =j
+              br:0
+            end end
+            $backward if $next =count end
+            $m 1 + =m
+            br:0
+          end end
+        end
+        $row 1 + =row
+        $start 2187 + =start
+        br:0
+      end end
+      $written
+    `]
+  });
+  new Uint8Array(kernelMemory.buffer,kernelAddr.active,entries)[home] = 1;
+  dist[home*2187] = 1;
+  let seen = 1;
+  for (let d = 1; d <= lastLayer && seen < dist.length; d++) {
+    const backwardsLayer = d >= backwards;
+    const added = code.layer(d,backwardsLayer);
+    if (!added) break;
+    seen += added;
+  }
+  kernelEnd = restore;
+  return dist;
+}
+
+const cornerDist = buildPattern('corner',cornerRow,
+  Uint32Array.from(cornerSymRow,(x,i) => x+(i%18)*16*2187),cornerStabilizers,0,15,10);
+function cornerH(p,t) {
+  return cornerDist[permClass[p]*2187+symTwist[permSym[p]*2187+t]]-1;
+}
+const phaseDist = packPhase(buildPattern('phase',fsRows,fsSyms,phaseStabilizers,fsClass[homeSlice<<11]>>4,10,10));
+// Distances use one-based codes. Two-bit buckets cover <=8, 9, 10, and >=11.
+function packPhase(raw) {
+  const last = Math.ceil(raw.length/4);
+  const hot = new Uint8Array(last);
+  for (let i = 0; i < last; i++) {
+    const j = i*4;
+    const a = raw[j] || 12, b = raw[j+1] || 12, c = raw[j+2] || 12, d = raw[j+3] || 12;
+    hot[i] = Math.max(0,a-9) | Math.max(0,b-9)<<2 | Math.max(0,c-9)<<4 | Math.max(0,d-9)<<6;
+    raw[i*2] = a | b<<4;
+    raw[i*2+1] = c | d<<4;
+  }
+  kernelEnd = kernelAddr.phase + last*2;
+  kernelTable('packed',hot);
+  return raw.subarray(0,last*2);
+}
+const sliceBits = Uint32Array.from(sl, s => s << 11);
+for (let i = 0; i < fsClass.length; i++) fsClass[i] = (fsClass[i] >> 4) * 2187 * 16 + (fsClass[i] & 15);
+function jointH(t,fs) {
+  const x = fsClass[fs];
+  const i = (x>>>4)+symTwist[(x&15)*2187+t];
+  return phaseDist[i>>1] >> ((i&1)*4) & 15;
+}
+function fullH(t,f,s) {
+  return jointH(t,(s<<11)|f)-1;
+}
+
 function coords(cube) {
   return [orient(cube[1],3), orient(cube[3],2), slice(cube[2])];
 }
 
-const optimalNodeBudget = 14_000_000;
+const optimalNodeBudget = 76_000_000;
 let nodes = 0, limit = Infinity;
 const path = new Uint8Array(40);
 function secondPhase(p,e,s,d,last,at) {
@@ -437,7 +562,7 @@ function secondPhase(p,e,s,d,last,at) {
 }
 function firstPhase(t,f,s,d,last,at) {
   nodes++;
-  if (phase1H(t,f,s) > d) return false;
+  if (fullH(t,f,s) > d) return false;
   if (d === 0) return true;
   for (const m of legal[last]) {
     path[at] = m;
@@ -447,7 +572,7 @@ function firstPhase(t,f,s,d,last,at) {
 }
 function fallback(cube) {
   const [t,f,s] = coords(cube);
-  let a = phase1H(t,f,s);
+  let a = fullH(t,f,s);
   while (!firstPhase(t,f,s,a,6,0)) a++;
   for (let j = 0; j < a; j++) cube = multiply(cube,moves[path[j]]);
   const p = rank(cube[0]), e = rank(cube[2].slice(0,8)), k = rank(cube[2].slice(8));
@@ -487,91 +612,204 @@ const axes = [
   [rotations(corners,axis.map(f => axis[f])),rotations(edges,axis.map(f => axis[f]))]
 ];
 // The inverse's edge coordinates are unions of contributions from four disjoint groups.
-const inverseEdgeCoords = axes.map(([, [p,shift]]) => identity(4).map(group => {
-  const table = new Uint32Array(24**3);
-  const bits = identity(3).map(i => identity(24).map(code => {
-    const j = group*3+i, piece = code>>1;
-    const ori = (code&1) ^ shift[j] ^ shift[piece];
-    return ((ori << p[j]) & 2047) | (p[piece]>=8 ? 1 << (p[j]+11) : 0);
-  }));
-  for (let a = 0; a < 24; a++) for (let b = 0; b < 24; b++) for (let c = 0; c < 24; c++) {
-    table[edgeCode(a,b,c)] = bits[0][a] | bits[1][b] | bits[2][c];
-  }
-  return table;
-}));
-const [invE0,invE1,invE2] = inverseEdgeCoords;
-// Sum three nonoverlapping corner blocks to get all inverse twist coordinates.
-const invLow = new Float64Array(40320*81), invHigh = new Float64Array(40320*27);
-const invLast = new Float64Array(40320*3), lastTwist = new Uint8Array(2187);
-const digits = identity(2187).map(i => unor(i,8,3));
-for (let t = 0; t < 2187; t++) lastTwist[t] = digits[t][7];
-for (let p = 0; p < 40320; p++) {
-  const pieces = unrank(p,8);
-  const parts = pieces.map((piece,i) => identity(3).map(o => {
-    let packed = 0;
-    for (let a = 0; a < 3; a++) {
-      const [pos,shift] = axes[a][0], j = pos[piece];
-      if (j !== 7) packed += ((shift[piece]-shift[i]-o+6)%3) * 3**j * 4096**a;
+for (let a = 0; a < axes.length; a++) {
+  const [, [p,shift]] = axes[a];
+  const table = kernelTable('inverse'+a,4*24**3,Uint32Array);
+  for (let group = 0; group < 4; group++) {
+    const bits = identity(3).map(i => identity(24).map(code => {
+      const j = group*3+i, piece = code>>1;
+      const ori = (code&1) ^ shift[j] ^ shift[piece];
+      return ((ori << p[j]) & 2047) | (p[piece]>=8 ? 1 << (p[j]+11) : 0);
+    }));
+    const offset = group*24**3;
+    for (let a = 0; a < 24; a++) for (let b = 0; b < 24; b++) for (let c = 0; c < 24; c++) {
+      table[offset+edgeCode(a,b,c)] = bits[0][a] | bits[1][b] | bits[2][c];
     }
-    return packed;
-  }));
-  for (let k = 0; k < 81; k++) {
-    const o = digits[k];
-    invLow[p*81+k] = parts[0][o[0]]+parts[1][o[1]]+parts[2][o[2]]+parts[3][o[3]];
   }
-  for (let k = 0; k < 27; k++) {
-    const o = digits[k];
-    invHigh[p*27+k] = parts[4][o[0]]+parts[5][o[1]]+parts[6][o[2]];
+}
+// Inverse twist contributions depend only on the pieces in each position block.
+const invLow = kernelTable('low',4096*81,Float64Array);
+const invHigh = kernelTable('high',512*27,Float64Array);
+const invLast = kernelTable('last',8*3,Float64Array);
+const inverseBlocks = kernelTable('parts',40320,Uint32Array);
+const lastTwist = Uint8Array.from(identity(2187),t => unor(t,8,3)[7]);
+const contribution = identity(8).map(i => identity(8).map(piece => identity(3).map(o => {
+  let packed = 0;
+  for (let a = 0; a < 3; a++) {
+    const [pos,shift] = axes[a][0], j = pos[piece];
+    if (j !== 7) packed += ((shift[piece]-shift[i]-o+6)%3) * 3**j * 4096**a;
   }
-  for (let k = 0; k < 3; k++) invLast[p*3+k] = parts[7][k];
+  return packed;
+})));
+const lowSeen = new Uint8Array(4096), highSeen = new Uint8Array(512);
+const digits = identity(81).map(i => unor(i,8,3));
+for (let p = 0; p < 40320; p++) {
+  const q = unrank(p,8);
+  const low = q[0] | q[1]<<3 | q[2]<<6 | q[3]<<9;
+  const high = q[4] | q[5]<<3 | q[6]<<6;
+  inverseBlocks[p] = low | high<<12 | q[7]<<21;
+  if (!lowSeen[low]) {
+    lowSeen[low] = 1;
+    const a = contribution[0][q[0]], b = contribution[1][q[1]];
+    const c = contribution[2][q[2]], d = contribution[3][q[3]];
+    for (let k = 0; k < 81; k++) {
+      const o = digits[k];
+      invLow[low*81+k] = a[o[0]]+b[o[1]]+c[o[2]]+d[o[3]];
+    }
+  }
+  if (!highSeen[high]) {
+    highSeen[high] = 1;
+    const a = contribution[4][q[4]], b = contribution[5][q[5]], c = contribution[6][q[6]];
+    for (let k = 0; k < 27; k++) {
+      const o = digits[k];
+      invHigh[high*27+k] = a[o[0]]+b[o[1]]+c[o[2]];
+    }
+  }
 }
-function inverseH(table,t,a,b,c,e) {
-  const x = table[0][a]|table[1][b]|table[2][c]|table[3][e];
-  return fullH(t,x&2047,maskIndex[x>>11]);
-}
+for (let i = 0; i < 8; i++) invLast.set(contribution[7][i],i*3);
 const phase2Masks = [0,1,2].map(a => all.reduce((mask,m) =>
   mask | ((m%3 === 1 || (m/3|0)%3 === (3-a)%3) ? 1<<m : 0),0));
 const FOUND = 1, BUDGET = 2;
-function search(p,t,f,s,u,g,j,v,h,k,e0,e1,e2,e3,d,last,at,blocked) {
-  if (!d) {
-    return e0 === edgeHome[0] && e1 === edgeHome[1] && e2 === edgeHome[2] && e3 === edgeHome[3] ? FOUND : 0;
+const legalMasks = legal.map(list => list.reduce((mask,m) => mask | 1<<m,0));
+function makeOptimalSearch() {
+  kernelTable('twist',twist);
+  kernelTable('flip',flip);
+  kernelTable('slice',sliceBits);
+  kernelTable('cp',cp);
+  kernelTable('edge',edgeNext);
+  kernelTable('axis',Uint8Array.from(axisMoves));
+  kernelTable('faces',Uint8Array.from(all,m => m/3|0));
+  kernelTable('legal',Int32Array.from(legalMasks));
+  kernelTable('cornerRow',Uint32Array.from(permClass,(r,p) => r*2187*16+permSym[p]));
+  kernelTable('fs',fsClass);
+  kernelTable('sym',symTwist);
+  kernelTable('edgeMask',maskIndex);
+  kernelTable('lastTwist',lastTwist);
+  for (let i = 0; i < 3; i++) {
+    kernelAddr['avoid'+i] = phase2Masks[i];
   }
-  d--;
-  for (const m of legal[last]) {
-    if (blocked >> m & 1) continue;
-    if (++nodes >= limit) return BUDGET;
-    const tn = twist[t*18+m], fn = flip[f*18+m], sn = sl[s*18+m];
-    const f0 = fullH(tn,fn,sn);
-    if (f0 > d) continue;
-    const pn = cp[p*18+m];
-    if (cornerH(pn,tn) > d) continue;
-    const n = axisMoves[m], r = axisMoves[n];
-    const un = twist[u*18+n], gn = flip[g*18+n], jn = sl[j*18+n];
-    const f1 = fullH(un,gn,jn);
-    if (f1 > d) continue;
-    const vn = twist[v*18+r], hn = flip[h*18+r], kn = sl[k*18+r];
-    const f2 = fullH(vn,hn,kn);
-    // A shortest path at a tight phase-one bound cannot end in that axis’s subgroup.
-    if (f2 > d || (d && f0 === d && f1 === d && f2 === d)) continue;
-    const a = edgeNext[e0*18+m], b = edgeNext[e1*18+m], c = edgeNext[e2*18+m], e = edgeNext[e3*18+m];
-    // Inverse bounds constrain the first move by the same subgroup argument.
-    let mask = 0;
-    if (d <= phaseDepth+1) {
-      const packed = invLow[pn*81+tn%81] + invHigh[pn*27+(tn/81|0)] + invLast[pn*3+lastTwist[tn]];
-      const h0 = inverseH(invE0,packed&4095,a,b,c,e);
-      if (h0 > d) continue;
-      const h1 = inverseH(invE1,packed>>12&4095,a,b,c,e);
-      if (h1 > d) continue;
-      const h2 = inverseH(invE2,packed/16777216|0,a,b,c,e);
-      if (h2 > d) continue;
-      mask = (h0===d ? phase2Masks[0] : 0) | (h1===d ? phase2Masks[1] : 0) | (h2===d ? phase2Masks[2] : 0);
+  for (let i = 0; i < 4; i++) kernelAddr['home'+i] = edgeHome[i];
+  const phase = (t,f,s,m,n) => `
+    $${t} 18 * $${m} + 1 << ld16:twist =${t}n
+    $${f} 18 * $${m} + 1 << ld16:flip =${f}n
+    $${s} 18 * $${m} + 2 << ld:slice =${s}n
+    $${t}n $${f}n $${s}n | $depth @joint ~${n} $depth gt brif:0
+  `;
+  const inverse = i => `
+    $an 2 << ld:inverse${i}
+    $bn 13824 + 2 << ld:inverse${i} |
+    $cn 27648 + 2 << ld:inverse${i} |
+    $en 41472 + 2 << ld:inverse${i} | =x
+    ${['$lo 4095 &','$lo 12 >> 4095 &','$hi'][i]}
+    $x 2047 & $x 11 >> 1 << ld16:edgeMask 11 << | $depth @joint
+    ~h${i} $depth gt brif:0
+  `;
+  const args = 'p t f s u g j v h k a b c e d last at blocked';
+  const save = remaining => `
+    $at 72 * =x
+    ${args.replace('d last at blocked','depth last at mask').split(' ').map((key,i) =>
+      `$x ${i*4} + ${key === 'mask' ? remaining+' -1 ^' : '$'+key} st:frames`).join('\n    ')}
+  `;
+  const wasm = wasmKernels(kernelMemory, kernelAddr, {
+    joint: ['t x depth','index',`
+      $x 2 << ld:fs =x
+      $x 4 >> $x 15 & 2187 * $t + 1 << ld16:sym + =index
+      $depth 10 ge if
+        $index 2 >> ld8:packed $index 3 & 1 << >> 3 & 9 + ret
+      end
+      $index 1 >> ld8:phase $index 1 & 2 << >> 15 &
+    `],
+    walk: [args,
+      'moves m n r depth tn fn sn un gn jn vn hn kn f0 f1 f2 pn cr an bn cn en lo hi h0 h1 h2 mask x status packed',`
+      $d eqz if
+        $a #home0 eq $b #home1 eq & $c #home2 eq & $e #home3 eq & ret
+      end
+      $d =depth
+      $d 1 - =d
+      $last 2 << ld:legal $blocked -1 ^ & =moves
+      block loop
+        $moves eqz brif:1
+        $moves ctz =m
+        $moves $moves 1 - & =moves
+        0 ld:counters 1 - ~r eqz if
+          0 0 st:counters
+          0 $at st:savedDepth
+          ${save('$moves 1 $m << |')}
+          2 ret
+        end
+        0 $r st:counters
+        block
+          ${phase('t','f','s','m','f0')}
+          $p 18 * $m + 1 << ld16:cp ~pn 2 << ld:cornerRow =cr
+          $cr 4 >> $cr 15 & 2187 * $tn + 1 << ld16:sym + ld8:corner $depth gt brif:0
+          $m ld8:axis ~n ld8:axis =r
+          ${phase('u','g','j','n','f1')}
+          ${phase('v','h','k','r','f2')}
+          $d 0 ne $f0 $depth eq & $f1 $depth eq & $f2 $depth eq & brif:0
+          $a 18 * $m + 1 << ld16:edge =an
+          $b 18 * $m + 1 << ld16:edge =bn
+          $c 18 * $m + 1 << ld16:edge =cn
+          $e 18 * $m + 1 << ld16:edge =en
+          0 =mask
+          $depth 12 le if
+            $pn 2 << ld:parts =x
+            $x 4095 & 81 * $tn 81 % + 3 << ldf:low
+            $x 12 >> 511 & 27 * $tn 81 / + 3 << ldf:high fadd
+            $x 21 >> 3 * $tn ld8:lastTwist + 3 << ldf:last fadd
+            trunc64 ~packed wrap =lo
+            $packed 24 ext64 shr64 wrap =hi
+            ${inverse(0).replace('brif:0','brif:1')}
+            ${inverse(1).replace('brif:0','brif:1')}
+            ${inverse(2).replace('brif:0','brif:1')}
+            $h0 $depth eq -1 * #avoid0 &
+            $h1 $depth eq -1 * #avoid1 & |
+            $h2 $depth eq -1 * #avoid2 & | =mask
+          end
+          $at $m st8:route
+          $pn $tn $fn $sn 11 >> $un $gn $jn 11 >> $vn $hn $kn 11 >>
+          $an $bn $cn $en $d $m ld8:faces $at 1 + $mask @walk ~status
+          if
+            $status 2 eq if ${save('$moves')} end
+            $status ret
+          end
+        end
+        br:0
+      end end
+      0
+    `]
+  });
+  const counter = new Uint32Array(kernelMemory.buffer,kernelAddr.counters,1);
+  const route = new Uint8Array(kernelMemory.buffer,kernelAddr.route,path.length);
+  const savedDepth = new Uint32Array(kernelMemory.buffer, kernelAddr.savedDepth, 1);
+  const frames = new Int32Array(kernelMemory.buffer, kernelAddr.frames, 40*18);
+  // Saved frames resume at the first untested child, then unwind through older siblings.
+  function run(stack, routePrefix) {
+    if (nodes >= limit) return BUDGET;
+    if (routePrefix) route.set(routePrefix);
+    while (stack.length) {
+      const state = stack.pop();
+      const count = Math.min(0xffffffff,limit-nodes);
+      counter[0] = count;
+      const status = wasm.walk(...state);
+      nodes += count-counter[0];
+      if (status === FOUND) {
+        path.set(route);
+        return FOUND;
+      }
+      if (status === BUDGET) {
+        for (let at = state[16]; at <= savedDepth[0]; at++) {
+          const saved = frames.slice(at*18,at*18+18);
+          if (saved[17] !== -1) stack.push(saved);
+        }
+        return BUDGET;
+      }
     }
-    path[at] = m;
-    const status = search(pn,tn,fn,sn,un,gn,jn,vn,hn,kn,a,b,c,e,d,m/3|0,at+1,mask);
-    if (status) return status;
+    return 0;
   }
-  return 0;
+  return {run, route};
 }
+const kernelSearch = makeOptimalSearch();
+function search(...state) { return kernelSearch.run([state]); }
 
 function invert(cube) {
   const out = [[],[],[],[]];
@@ -683,6 +921,32 @@ function improve(cube,answer) {
   return answer;
 }
 
+// Shorten a bounded window of a valid incumbent before considering whole-cube proofs.
+function shorten(answer) {
+  const solved = [identity(8),Array(8).fill(0),identity(12),Array(12).fill(0)];
+  windows: for (let first = 0; first+8 <= answer.length; first++) {
+    let cube = solved;
+    for (let last = first; last < Math.min(first+14,answer.length); last++) {
+      cube = multiply(cube,moves[answer[last]]);
+      const width = last-first+1;
+      if (width < 8) continue;
+      const {state,lower} = roots(cube);
+      limit = nodes+Math.min(60_000,350*(width-7)**3);
+      for (let d = lower; d < width; d++) {
+        const status = search(...state,d,6,0,0);
+        if (status === BUDGET) break;
+        if (status === FOUND) {
+          answer = normalize([...answer.slice(0,first),...path.slice(0,d).reverse().map(inverseMove),
+            ...answer.slice(last+1)]);
+          first = Math.max(-1,first-4);
+          continue windows;
+        }
+      }
+    }
+  }
+  return answer;
+}
+
 console.error('cube-ready');
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -690,27 +954,52 @@ const ids = readdirSync(input).sort();
 const jobs = ids.map(id => {
   const cube = parse(readFileSync(join(input,id,'cube.txt'),'utf8').trim());
   limit = Infinity;
-  const answer = normalize(improve(cube,normalize(fallback(cube))));
-  return {id,answer,...roots(cube),proven:false};
+  const incumbent = normalize(improve(cube,normalize(fallback(cube))));
+  const answer = shorten(incumbent);
+  return {id,answer,...roots(cube),proven:false,priority:incumbent.length-answer.length};
 });
-jobs.sort((a,b) => a.answer.length-b.answer.length || a.lower-b.lower);
-// Search the same threshold across the set before investing in deeper proofs.
-const firstDepth = Math.min(...jobs.map(job => job.lower));
-limit = nodes+optimalNodeBudget;
-outer: for (let d = firstDepth; d <= 18; d++) {
+// Give each active threshold a turn before spending another slice on its proof.
+const stop = nodes+optimalNodeBudget;
+for (const job of jobs) {
+  job.depth = job.lower;
+  job.weight = 0;
+  job.lastNodes = job.iterationNodes = 0;
+}
+for (;;) {
+  if (nodes >= stop) break;
+  let next, best = Infinity;
   for (const job of jobs) {
-    if (job.proven || d < job.lower) continue;
-    if (d >= job.answer.length) {
+    if (job.proven || job.depth > 18) continue;
+    if (job.depth >= job.answer.length) {
       job.proven = true;
       continue;
     }
-    const status = search(...job.state,d,6,0,0);
-    if (status === BUDGET) break outer;
-    if (status === FOUND) {
-      job.answer = path.slice(0,d);
-      job.proven = true;
-    } else if (d+1 === job.answer.length) job.proven = true;
+    const cost = job.depth >= 16 ? 0.10*(Math.log2(job.lastNodes+1)-(4*job.depth-43)) : 0;
+    const rank = job.depth+cost-0.48*(job.answer.length-job.depth+0.75*job.priority)+job.weight;
+    if (rank < best) {
+      next = job;
+      best = rank;
+    }
   }
+  if (!next) break;
+  const d = next.depth;
+  next.stack ??= [[...next.state,d,6,0,0]];
+  limit = Math.min(stop,nodes+(d < 16 ? 6_000_000 : 8_000_000));
+  const before = nodes;
+  const status = kernelSearch.run(next.stack,next.route);
+  next.iterationNodes += nodes-before;
+  if (status === BUDGET) {
+    next.route = kernelSearch.route.slice();
+    next.weight += 0.18;
+    continue;
+  }
+  next.stack = next.route = undefined;
+  next.weight = 0;
+  next.lastNodes = next.iterationNodes;
+  next.iterationNodes = 0;
+  if (status === FOUND) next.answer = path.slice(0,d);
+  next.depth++;
+  if (status === FOUND || next.depth === next.answer.length) next.proven = true;
 }
 let fallbacks = 0;
 for (const {id,answer,proven} of jobs.sort((a,b) => a.id.localeCompare(b.id))) {
