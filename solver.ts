@@ -313,7 +313,7 @@ const reducing = wasm.reducers;
 buildPhaseOne();
 
 const path = shared.PATH;
-const searchCap = 185_000_000;
+const searchCap = 200_000_000;
 const rescueCap = Math.round(searchCap*70/100);
 const probeCap = Math.round(searchCap*3/130);
 // The charged count is cap - remainingWork, including across cap changes.
