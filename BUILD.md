@@ -13,3 +13,7 @@ During depth nine, a small temporary lookup table in linear-memory page
 padding folds each reducing move into the byte code. The padding is
 cleared after the build. The search and its tables retain their existing
 representations.
+
+The startup code reuses decoded twists across symmetries, expands the ten
+phase-two table updates in move order, and reads groups of four distinct
+depth-nine destinations before storing them.

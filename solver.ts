@@ -154,7 +154,13 @@ function table(n, decode, transition, choices=all, result=new Uint16Array(n*choi
 }
 function orientations(k,a,b) {
   const base = 3-k;
-  return orient(b[k].map(v => (a[v>>2]+(v&3))%base),base);
+  const move = b[k];
+  let code = 0;
+  for (let i = move.length-2; i >= 0; i--) {
+    const v = move[i];
+    code = code*base + (a[v>>2]+(v&3))%base;
+  }
+  return code;
 }
 const T = table(2187,i => unor(i,3,8), (a,b) => orientations(0,a,b),all,shared.T);
 const F = table(2048,i => unor(i,2,12),(a,b) => orientations(1,a,b));
@@ -199,7 +205,12 @@ function inverseRank(n,result) {
 }
 const IP = inverseRank(8,shared.IP), IS = inverseRank(4,shared.IS);
 const top = shared.TOP;
-for (let i = 0; i < top.length; i++) top[i] = 69-subset(unrank(i,8),4);
+for (let i = 0; i < top.length; i++) {
+  const p = unrank(i,8);
+  let mask = 0;
+  for (let j = 0; j < 8; j++) mask |= (p[j]>>>2)<<j;
+  top[i] = 69-subsetIndex[mask];
+}
 
 function pair(a,b,width,dist) {
   // These small temporary action tables occupy phase-one scratch after its queue.
@@ -225,10 +236,19 @@ const sm = shared.SM;
 sm.set(sym.flatMap(s => s[1]));
 const undo = make(16,k => k&8 ? (k&9)|(k&2)<<1|(k&4)>>1 : k);
 const st = shared.ST;
-for (let i = 0; i < st.length; i++) {
-  const k = i/2187|0, [[p]] = sym[k][0], sign = 1-2*(counts[k]&1), out = [];
-  unor(i%2187,3,8).forEach((v,j) => { out[p[j]] = (3+sign*v)%3; });
-  st[i] = orient(out,3);
+{
+  const twistDigits = make(2187,t => unor(t,3,8));
+  for (let k = 0; k < 16; k++) {
+    const [[p]] = sym[k][0], sign = 1-2*(counts[k]&1);
+    const weight = p.map(i => i === 7 ? 0 : 3**i);
+    const offset = k*2187;
+    for (let t = 0; t < 2187; t++) {
+      const digits = twistDigits[t];
+      let code = 0;
+      for (let j = 0; j < 8; j++) code += weight[j]*((3+sign*digits[j])%3);
+      st[offset+t] = code;
+    }
+  }
 }
 function permute(x,p) {
   let y = 0;
@@ -324,7 +344,7 @@ const reducing = wasm.reducers;
 buildPhaseOne();
 
 const path = shared.PATH;
-const searchCap = 225_000_000;
+const searchCap = 235_000_000;
 const rescueCap = Math.round(searchCap*70/100);
 const probeCap = Math.round(searchCap*3/130);
 // The charged count is cap - remainingWork, including across cap changes.

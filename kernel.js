@@ -48,6 +48,19 @@ const exportsList = [
 
 // Inline instruction sequences. Braces delimit the argument sequences.
 const inline = {
+  enqueue_pair: ['offset', `
+    get i get offset add load16 set u
+    get j get offset add load16 set v
+    get dist get u get width mul add get v add set y
+    get y load8 const 255 eq if
+      get y get d store8
+      get scratch get tail const 2 shl add get u const 7 shl get v or store32
+      get tail const 1 add set tail
+    end
+  `],
+  terminal_destination: ['selected', `
+    get canonical get corner get selected load SELECTED const 1 shl add load CORNER_BFS add
+  `],
   finish_transition: ['selected', `
     get canonical get corner get selected load SELECTED const 1 shl add load CORNER_BFS add set to
     get to get update get to load PC add load8 store PC
@@ -191,7 +204,7 @@ const functions = [
     end end
     get count return
   `],
-  ['finish_transitions', 'count canonical offset move', 'j end bulk corner update to', `
+  ['finish_transitions', 'count canonical offset move', 'j end bulk corner update to a b c e ac bc cc ec', `
     ;; Every contribution in this layer is a depth-nine reducing move.
     ;; The byte lookup folds each move into the stored code without branches.
     get count const 1 shl set end
@@ -200,10 +213,20 @@ const functions = [
     const TERMINAL_UPDATE get move const 8 shl add set update
     block loop
       get j get bulk lt_u eqz br_if 1
-      finish_transition { get j }
-      finish_transition { get j const 2 add }
-      finish_transition { get j const 4 add }
-      finish_transition { get j const 6 add }
+      terminal_destination { get j } set a
+      terminal_destination { get j const 2 add } set b
+      terminal_destination { get j const 4 add } set c
+      terminal_destination { get j const 6 add } set e
+      ;; A fixed corner transformation is a permutation, so these four
+      ;; destinations are distinct and can all be read before storing.
+      get update get a load PC add load8 set ac
+      get update get b load PC add load8 set bc
+      get update get c load PC add load8 set cc
+      get update get e load PC add load8 set ec
+      get a get ac store PC
+      get b get bc store PC
+      get c get cc store PC
+      get e get ec store PC
       get j const 8 add set j
       br 0
     end end
@@ -626,7 +649,7 @@ const functions = [
   ['word_used', '', '', `
     get premove_word return
   `],
-  ['pair_distances', 'a b dist width', 'scratch head tail d end x i j m u v y', `
+  ['pair_distances', 'a b dist width', 'scratch head tail d end x i j u v y', `
     ;; The region for phase-one codes is still unused at this point.
     const PC set scratch
     get dist const 0 store8
@@ -643,20 +666,16 @@ const functions = [
         get scratch const 4 get head mul add load32 set x
         get a const 20 get x const 7 shr_u mul add set i
         get b const 20 get x const 127 and mul add set j
-        const 0 set m
-        block loop
-          get m const 20 lt_s eqz br_if 1
-          get i get m add load16 set u
-          get j get m add load16 set v
-          get dist get u get width mul add get v add set y
-          get y load8 const 255 eq if
-            get y get d store8
-            get scratch const 4 get tail mul add get u const 7 shl get v or store32
-            get tail const 1 add set tail
-          end
-          get m const 2 add set m
-          br 0
-        end end
+        enqueue_pair { const 0 }
+        enqueue_pair { const 2 }
+        enqueue_pair { const 4 }
+        enqueue_pair { const 6 }
+        enqueue_pair { const 8 }
+        enqueue_pair { const 10 }
+        enqueue_pair { const 12 }
+        enqueue_pair { const 14 }
+        enqueue_pair { const 16 }
+        enqueue_pair { const 18 }
         get head const 1 add set head
         br 0
       end end
