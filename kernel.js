@@ -26,7 +26,11 @@ for (const [width, tables] of tableGroups) {
     cursor += width * count;
   }
 }
-const pages = Math.ceil(cursor / 65536);
+// A depth-nine reducer needs only a unique move or a multiple-move marker.
+// Use the existing page padding for its transient 18-by-256 update table.
+const terminalUpdateBytes = 18 * 256;
+const terminalUpdate = cursor;
+const pages = Math.ceil((cursor + terminalUpdateBytes) / 65536);
 const homeCoordinate = 494 << 23;
 
 const globals = {
@@ -44,6 +48,10 @@ const exportsList = [
 
 // Inline instruction sequences. Braces delimit the argument sequences.
 const inline = {
+  finish_transition: ['selected', `
+    get canonical get corner get selected load SELECTED const 1 shl add load CORNER_BFS add set to
+    get to get update get to load PC add load8 store PC
+  `],
   move_coord: ['x m', `get x const 0xfff and const 18 mul get m add const 1 shl load T get x const 12 shr_u const 2047 and const 18 mul get m add const 2 shl load F or get x const 23 shr_u const 18 mul get m add const 2 shl load S or`],
   canonical_index: ['row twist', `get row const 4 shr_u get row const 15 and const 2187 mul get twist add const 1 shl load ST add`],
   depth: ['code', `get code const 205 mul const 12 shr_u`],
@@ -76,7 +84,7 @@ const functions = [
     get frame const 192 mul set start
     get start get mask const 63 and add const 2 shl load CANON get start const 64 add get mask const 6 shr_u const 63 and add const 2 shl load CANON or get start const 128 add get mask const 12 shr_u add const 2 shl load CANON or return
   `],
-  ['build_phase_one', 'rows', 'seed_row start d base_code prior multiple frontier next_frontier r origin count t m transition canonical frame destination undo_move stabilizers fix offset code j added to old slot prior_mask', `
+  ['build_phase_one', 'rows', 'seed_row start d', `
     ;; The host provides symmetry, stabilizer, and class transitions in place.
     const HOME const 12 shr_u const 2 shl load CLASSES set seed_row
     canonical_index { get seed_row } { const 0 } set start
@@ -85,93 +93,124 @@ const functions = [
     const 1 set d
     block loop
       get d const 9 le_s eqz br_if 1
-      get d const 20 mul set base_code
-      get base_code const 20 sub set prior
-      get base_code const 18 add set multiple
-      const 1 get d const 1 sub shl set frontier
-      const 1 get d shl set next_frontier
-      const 0 set r
-      block loop
-        get r get rows lt_s eqz br_if 1
-        get r const 1 shl load TOUCHED get frontier and eqz if
-          get r const 1 add set r
-          br 1
-        end
-        get r const 2187 mul set origin
-        const 0 set count
-        const 0 set t
-        block loop
-          get t const 2187 lt_s eqz br_if 1
-          get origin get t add load PC get prior sub const 20 lt_u if
-            get count const 1 shl get t store SELECTED
-            get count const 1 add set count
-          end
-          get t const 1 add set t
-          br 0
-        end end
-        const 0 set m
-        block loop
-          get m const 18 lt_s eqz br_if 1
-          get r const 18 mul get m add const 2 shl load TRANSITIONS set transition
-          get transition const 4 shr_u set canonical
-          get transition const 15 and set frame
-          get canonical const 2187 div_s set destination
-          get frame const 18 mul get m load INV add load SM set undo_move
-          get destination const 1 shl load FIXES const 1 or set stabilizers
-          block loop
-            get stabilizers eqz br_if 1
-            get stabilizers ctz set fix
-            get stabilizers get stabilizers const 1 sub and set stabilizers
-            get fix const 16 mul get frame add load COMPOSED const 18 mul get m add const 2187 mul set offset
-            get base_code get fix const 18 mul get undo_move add load SM add set code
-            const 0 set j
-            get d const 9 eq if
-              block loop
-                get j get count lt_s eqz br_if 1
-                get canonical get offset get j const 1 shl load SELECTED add const 1 shl load CORNER_BFS add set to
-                get to load PC set old
-                get old const 255 eq if
-                  get to get code store PC
-                else
-                  get old get base_code sub const 18 lt_u if.i32 get old get code ne else const 0 end if
-                    get to get multiple store PC
-                  end
-                end
-                get j const 1 add set j
-                br 0
-              end end
-            else
-              const 0 set added
-              block loop
-                get j get count lt_s eqz br_if 1
-                get canonical get offset get j const 1 shl load SELECTED add const 1 shl load CORNER_BFS add set to
-                get to load PC set old
-                get old const 255 eq if
-                  get to get code store PC
-                  get next_frontier set added
-                else
-                  get old get base_code sub const 18 le_u if.i32 get old get code ne else const 0 end if
-                    get to call mask_slot set slot
-                    get old get multiple eq if.i32 const 2 get slot mul const 1 add const 2 shl load MASKS else const 1 get old get base_code sub shl end set prior_mask
-                    const 2 get slot mul const 2 shl get to store MASKS
-                    const 2 get slot mul const 1 add const 2 shl get prior_mask const 1 get code get base_code sub shl or store MASKS
-                    get to get multiple store PC
-                  end
-                end
-                get j const 1 add set j
-                br 0
-              end end
-              get destination const 1 shl get destination const 1 shl load TOUCHED get added or store TOUCHED
-            end
-            br 0
-          end end
-          get m const 1 add set m
-          br 0
-        end end
+      get rows get d call phase_one_layer drop
+      get d const 1 add set d
+      br 0
+    end end
+  `],
+  ['phase_one_layer', 'rows d', 'base_code prior multiple frontier next_frontier r origin count m transition canonical frame destination undo_move stabilizers fix offset code j added to old slot prior_mask', `
+    get d const 20 mul set base_code
+    get base_code const 20 sub set prior
+    get base_code const 18 add set multiple
+    const 1 get d const 1 sub shl set frontier
+    const 1 get d shl set next_frontier
+    const 0 set r
+    block loop
+      get r get rows lt_s eqz br_if 1
+      get r const 1 shl load TOUCHED get frontier and eqz if
         get r const 1 add set r
+        br 1
+      end
+      get r const 2187 mul set origin
+      get origin get prior call select_twists set count
+      const 0 set m
+      block loop
+        get m const 18 lt_s eqz br_if 1
+        get r const 18 mul get m add const 2 shl load TRANSITIONS set transition
+        get transition const 4 shr_u set canonical
+        get transition const 15 and set frame
+        get canonical const 2187 div_s set destination
+        get frame const 18 mul get m load INV add load SM set undo_move
+        get destination const 1 shl load FIXES const 1 or set stabilizers
+        block loop
+          get stabilizers eqz br_if 1
+          get stabilizers ctz set fix
+          get stabilizers get stabilizers const 1 sub and set stabilizers
+          get fix const 16 mul get frame add load COMPOSED const 18 mul get m add const 2187 mul set offset
+          get base_code get fix const 18 mul get undo_move add load SM add set code
+          get d const 9 eq if
+            get count get canonical get offset get code const 180 sub call finish_transitions drop
+          else
+            const 0 set j
+            const 0 set added
+            block loop
+              get j get count lt_s eqz br_if 1
+              get canonical get offset get j const 1 shl load SELECTED add const 1 shl load CORNER_BFS add set to
+              get to load PC set old
+              get old const 255 eq if
+                get to get code store PC
+                get next_frontier set added
+              else
+                get old get base_code sub const 18 le_u if.i32 get old get code ne else const 0 end if
+                  get to call mask_slot set slot
+                  get old get multiple eq if.i32 const 2 get slot mul const 1 add const 2 shl load MASKS else const 1 get old get base_code sub shl end set prior_mask
+                  const 2 get slot mul const 2 shl get to store MASKS
+                  const 2 get slot mul const 1 add const 2 shl get prior_mask const 1 get code get base_code sub shl or store MASKS
+                  get to get multiple store PC
+                end
+              end
+              get j const 1 add set j
+              br 0
+            end end
+            get destination const 1 shl get destination const 1 shl load TOUCHED get added or store TOUCHED
+          end
+          br 0
+        end end
+        get m const 1 add set m
         br 0
       end end
-      get d const 1 add set d
+      get r const 1 add set r
+      br 0
+    end end
+  `],
+  ['select_twists', 'origin prior', 'count t mask | past span', `
+    ;; Scan sixteen codes at once, then append the matching twist indices in order.
+    get prior splat8 set past
+    const 20 splat8 set span
+    block loop
+      get t const 2176 lt_u eqz br_if 1
+      get origin get t add load128 PC get past sub8 get span lt8_u bitmask8 set mask
+      block loop
+        get mask eqz br_if 1
+        get count const 1 shl get t get mask ctz add store SELECTED
+        get count const 1 add set count
+        get mask get mask const 1 sub and set mask
+        br 0
+      end end
+      get t const 16 add set t
+      br 0
+    end end
+    block loop
+      get t const 2187 lt_u eqz br_if 1
+      get origin get t add load PC get prior sub const 20 lt_u if
+        get count const 1 shl get t store SELECTED
+        get count const 1 add set count
+      end
+      get t const 1 add set t
+      br 0
+    end end
+    get count return
+  `],
+  ['finish_transitions', 'count canonical offset move', 'j end bulk corner update to', `
+    ;; Every contribution in this layer is a depth-nine reducing move.
+    ;; The byte lookup folds each move into the stored code without branches.
+    get count const 1 shl set end
+    get end const -8 and set bulk
+    get offset const 1 shl set corner
+    const TERMINAL_UPDATE get move const 8 shl add set update
+    block loop
+      get j get bulk lt_u eqz br_if 1
+      finish_transition { get j }
+      finish_transition { get j const 2 add }
+      finish_transition { get j const 4 add }
+      finish_transition { get j const 6 add }
+      get j const 8 add set j
+      br 0
+    end end
+    block loop
+      get j get end lt_u eqz br_if 1
+      finish_transition { get j }
+      get j const 2 add set j
       br 0
     end end
   `],
@@ -642,6 +681,7 @@ const rawMemory = {
   load8: [0x2d, 0], load16: [0x2f, 0], load32: [0x28, 0],
   store8: [0x3a, 0], store32: [0x36, 2],
 };
+const simd = { splat8: 0x0f, lt8_u: 0x26, bitmask8: 0x64, sub8: 0x71, load128: 0 };
 const blocks = { block: [0x02, 0x40], loop: [0x03, 0x40],
                  if: [0x04, 0x40], 'if.i32': [0x04, 0x7f] };
 const branches = { br: 0x0c, br_if: 0x0d };
@@ -688,6 +728,9 @@ function emit(tokens, locals, bindings = new Map()) {
       if (op === '}') break;
       if (Object.hasOwn(opcodes, op)) {
         bytes.push(opcodes[op]);
+      } else if (Object.hasOwn(simd, op)) {
+        bytes.push(0xfd, ...uleb(simd[op]));
+        if (op === 'load128') bytes.push(0, ...uleb(layout[tokens[position++]][0]));
       } else if (Object.hasOwn(blocks, op)) {
         bytes.push(...blocks[op]);
       } else if (Object.hasOwn(branches, op)) {
@@ -696,7 +739,9 @@ function emit(tokens, locals, bindings = new Map()) {
         bytes.push(...rawMemory[op], 0);
       } else if (op === 'const') {
         const value = tokens[position++];
-        bytes.push(0x41, ...sleb(value === 'HOME' ? homeCoordinate : layout[value]?.[0] ?? Number(value)));
+        const address = value === 'HOME' ? homeCoordinate
+          : value === 'TERMINAL_UPDATE' ? terminalUpdate : layout[value]?.[0] ?? Number(value);
+        bytes.push(0x41, ...sleb(address));
       } else if (op === 'get' || op === 'set') {
         const name = tokens[position++];
         if (bindings.has(name)) {
@@ -745,8 +790,12 @@ function assembleKernel() {
     [6, vector(Object.values(globals).map(value => [i32, 1, 0x41, ...sleb(value), 0x0b]))],
     [7, vector(exportsList.map(name => [...wasmName(name), 0, ...uleb(functionNames.indexOf(name))]))],
     [10, vector(functions.map(([, , names, code], index) => {
-      const locals = words(names);
-      const declarations = vector(locals.length ? [[...uleb(locals.length), i32]] : []);
+      const [scalars, vectors = []] = names.split('|').map(words);
+      const locals = [...scalars, ...vectors];
+      const declarations = vector([
+        ...(scalars.length ? [[...uleb(scalars.length), i32]] : []),
+        ...(vectors.length ? [[...uleb(vectors.length), 0x7b]] : []),
+      ]);
       const body = emit(words(code), [...params[index], ...locals]);
       return sized([...declarations, ...body, 0x41, 0, 0x0b]);
     }))],
@@ -756,4 +805,4 @@ function assembleKernel() {
     ...sections.flatMap(([id, bytes]) => [id, ...sized(bytes)])]);
 }
 
-module.exports = { assembleKernel, layout, pages };
+module.exports = { assembleKernel, layout, pages, terminalUpdate, terminalUpdateBytes };

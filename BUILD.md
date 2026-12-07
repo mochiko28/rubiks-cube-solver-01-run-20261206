@@ -7,3 +7,9 @@ JavaScript source. Run `node solver.ts` to use the readable source directly.
 and encodes the module in memory at startup. The solver initializes the
 tables in that module's imported memory. Both entry points use Node's
 built-in modules.
+
+The phase-one build selects the current frontier with WebAssembly SIMD.
+During depth nine, a small temporary lookup table in linear-memory page
+padding folds each reducing move into the byte code. The padding is
+cleared after the build. The search and its tables retain their existing
+representations.

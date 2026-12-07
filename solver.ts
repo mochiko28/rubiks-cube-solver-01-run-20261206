@@ -1,6 +1,6 @@
 const fs = require('fs');
 
-const { assembleKernel, layout, pages } = require('./kernel.js');
+const { assembleKernel, layout, pages, terminalUpdate, terminalUpdateBytes } = require('./kernel.js');
 
 const memory = new WebAssembly.Memory({initial: pages, maximum: pages});
 const linear = memory.buffer;
@@ -290,7 +290,18 @@ function buildPhaseOne() {
   shared.FIXES.set(fixes);
   shared.INV.set(inv);
   shared.UNDO.set(undo);
+  // Unseen states acquire this move. A second distinct reducer marks a tie.
+  // Shallower depths, existing ties, and repeated moves keep their code.
+  const updates = new Uint8Array(linear, terminalUpdate, terminalUpdateBytes);
+  for (let move = 0; move < 18; move++) {
+    const code = 180 + move, row = move * 256;
+    for (let old = 0; old < 255; old++) {
+      updates[row + old] = old >= 180 && old < 198 && old !== code ? 198 : old;
+    }
+    updates[row + 255] = code;
+  }
   wasm.build_phase_one(reps.length);
+  updates.fill(0);
 }
 
 function key(x) {
@@ -313,7 +324,7 @@ const reducing = wasm.reducers;
 buildPhaseOne();
 
 const path = shared.PATH;
-const searchCap = 200_000_000;
+const searchCap = 225_000_000;
 const rescueCap = Math.round(searchCap*70/100);
 const probeCap = Math.round(searchCap*3/130);
 // The charged count is cap - remainingWork, including across cap changes.
